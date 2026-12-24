@@ -1,0 +1,233 @@
+# Keeps this fork in step with ccch1mneyyy/dsh-Go and builds the chroot-enabled
+# release APK whenever upstream moves.
+#
+# `main` is a pure mirror of upstream: the sync job fast-forwards it with the
+# merge-upstream API (a fork's GITHUB_TOKEN cannot read the upstream repository
+# directly), then merges main into `chroot`. `chroot` is this fork's default
+# branch: upstream plus the chroot launch method plus this workflow. A merge
+# conflict fails the sync job, so nothing is built from a half-merged tree.
+# Rebuild by hand with `gh workflow run chroot-release.yml`.
+name: Chroot Release APK
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: chroot-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync main and merge into chroot
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - name: Sync with upstream and merge
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def call(path, payload=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              req = urllib.request.Request(
+                  "https://api.github.com" + path, data=data,
+                  method="GET" if data is None else "POST",
+                  headers={"Authorization": "Bearer " + token,
+                           "Accept": "application/vnd.github+json",
+                           "Content-Type": "application/json",
+                           "X-GitHub-Api-Version": "2022-11-28"})
+              try:
+                  with urllib.request.urlopen(req) as r:
+                      return r.status, r.read().decode()
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode()
+
+          status, body = call("/repos/%s/merge-upstream" % repo, {"branch": "main"})
+          print("merge-upstream:", status, body)
+          if status == 409:
+              sys.exit("upstream main does not fast-forward: fix main and run the workflow again")
+          if status != 200:
+              sys.exit("merge-upstream failed with %d" % status)
+          upstream_moved = json.loads(body).get("merge_type") not in (None, "none")
+
+          status, body = call("/repos/%s/merges" % repo, {"base": "chroot", "head": "main"})
+          print("merge main into chroot:", status, body[:300])
+          if status == 409:
+              sys.exit("main does not merge into chroot: fix the conflict and run the workflow again")
+          if status not in (201, 204):
+              sys.exit("merging main into chroot failed with %d" % status)
+          merged = status == 201
+
+          status, body = call("/repos/%s/git/ref/heads/chroot" % repo)
+          if status != 200:
+              sys.exit("cannot read chroot: %d %s" % (status, body))
+          sha = json.loads(body)["object"]["sha"]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("changed=%s\nsha=%s\n" % ("true" if (upstream_moved or merged) else "false", sha))
+          print("changed:", upstream_moved or merged, "chroot:", sha)
+          PY
+
+  build:
+    name: Build the chroot release APK
+    needs: sync
+    if: needs.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FLUTTER_VERSION: 3.47.7
+      TZ: Asia/Shanghai
+      DSH_MAVEN_MIRRORS: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - name: Read the version name and build number
+        id: version
+        run: |
+          set -euo pipefail
+          name=$(sed -n 's/^version:[[:space:]]*\([^+[:space:]]*\).*/\1/p' app/pubspec.yaml)
+          [ -n "$name" ] || { echo 'No version in app/pubspec.yaml' >&2; exit 1; }
+          code=$(python3 tooling/build_number.py)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Building $name ($code)"
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: System tools for the runtime build
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends gpgv xz-utils
+      - name: Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$sdk/cmdline-tools" /tmp/ct
+          curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/ct
+          mv /tmp/ct/cmdline-tools "$sdk/cmdline-tools/latest"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Dependencies
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter_root="$(dirname "$(dirname "$(command -v flutter)")")"
+          printf "sdk.dir=%s\nflutter.sdk=%s\n" "$ANDROID_HOME" "$flutter_root" > android/local.properties
+          flutter pub get
+      # One fixed key across builds, so a new APK installs over the last one
+      # (a fresh debug key per runner would not). The keystore lives only for
+      # this job under RUNNER_TEMP and is removed again at the end.
+      - name: Materialize the signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_BASE64:?missing ANDROID_KEYSTORE_BASE64}"
+          : "${STORE_PASSWORD:?missing ANDROID_KEYSTORE_PASSWORD}"
+          : "${KEY_ALIAS:?missing ANDROID_KEY_ALIAS}"
+          : "${KEY_PASSWORD:?missing ANDROID_KEY_PASSWORD}"
+          store="$RUNNER_TEMP/release.jks"
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$store"
+          cat > app/android/key.properties <<KEYPROPS
+          storeFile=$store
+          storePassword=$STORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          KEYPROPS
+          umask 022
+          echo "Signed with key alias $KEY_ALIAS"
+      - name: Runtime bundle and root-pty
+        run: |
+          set -euo pipefail
+          bash runtime/build-runtime.sh arm64-v8a
+          python3 -I tooling/check_runtime_bundle.py arm64
+          python3 -I runtime/root-pty/build.py
+      - name: Build release APK
+        # The 2.5 GB daemon heap in gradle.properties runs out while zipflinger
+        # deflates libapp.so (~68 MB): java.lang.OutOfMemoryError: Java heap space
+        # in :app:packageArm64Release. The hosted runner has 16 GB.
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1024m -XX:ReservedCodeCacheSize=512m
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.code }}
+        run: tooling/build-apk.sh --no-companion --build-name "$VERSION_NAME" --build-number "$BUILD_NUMBER"
+      - name: Package failure diagnostics
+        if: failure()
+        run: |
+          free -m || true
+          for f in "$HOME"/.gradle/daemon/*/daemon-*.out.log; do
+            [ -f "$f" ] || continue
+            echo "=== $f"
+            tail -c 20000 "$f" || true
+          done
+          ls -la app/build/app/outputs/flutter-apk 2>/dev/null | head -20 || true
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks" app/android/key.properties
+      - name: Name the release assets
+        id: assets
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+        run: |
+          set -euo pipefail
+          out=app/build/app/outputs/flutter-apk
+          apk="dsh-go-$VERSION_NAME-chroot-arm64.apk"
+          mv "$out/app-arm64-release.apk" "$out/$apk"
+          (cd "$out" && sha256sum "$apk" > SHA256SUMS)
+          {
+            echo "apk=$apk"
+            echo "out=$out"
+          } >> "$GITHUB_OUTPUT"
+          cat "$out/SHA256SUMS"
+      - name: Keep the APK as a run artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chroot-apk-${{ steps.version.outputs.name }}-${{ steps.version.outputs.code }}
+          path: |
+            ${{ steps.assets.outputs.out }}/dsh-go-*.apk
+            ${{ steps.assets.outputs.out }}/SHA256SUMS
+          retention-days: 14
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          BUILD_NUMBER: ${{ steps.version.outputs.code }}
+          OUT: ${{ steps.assets.outputs.out }}
+          APK: ${{ steps.assets.outputs.apk }}
+        run: |
+          set -euo pipefail
+          tag="chroot-v$VERSION_NAME-$BUILD_NUMBER"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --title "DSH Go chroot $VERSION_NAME (build $BUILD_NUMBER)" \
+            --notes "Chroot-enabled arm64 release built from ${{ needs.sync.outputs.sha }}, upstream $VERSION_NAME, signed with the fork's release key." \
+            "$OUT/$APK" "$OUT/SHA256SUMS"

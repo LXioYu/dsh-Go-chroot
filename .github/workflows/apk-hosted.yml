@@ -1,0 +1,91 @@
+# Builds a release APK of this branch on a GitHub-hosted runner. The repository"s
+# release workflow needs a self-hosted runner a fork does not have, so this one
+# sets up the toolchain itself: JDK 17, Flutter, Android SDK + NDK.
+name: Release APK (hosted)
+
+on:
+  push:
+    branches: [ci/apk-test]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      FLUTTER_VERSION: 3.47.7
+      TZ: Asia/Shanghai
+      DSH_MAVEN_MIRRORS: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: System tools for the runtime build
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends gpgv xz-utils
+      - name: Android SDK and NDK
+        run: |
+          set -euo pipefail
+          sdk="$RUNNER_TEMP/android-sdk"
+          mkdir -p "$sdk/cmdline-tools" /tmp/ct
+          curl -fsSL -o /tmp/cmdline-tools.zip https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip
+          unzip -q /tmp/cmdline-tools.zip -d /tmp/ct
+          mv /tmp/ct/cmdline-tools "$sdk/cmdline-tools/latest"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$sdkmanager" --licenses >/dev/null || true
+          "$sdkmanager" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Dependencies
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter_root="$(dirname "$(dirname "$(command -v flutter)")")"
+          printf "sdk.dir=%s\nflutter.sdk=%s\n" "$ANDROID_HOME" "$flutter_root" > android/local.properties
+          flutter pub get
+      - name: Runtime bundle and root-pty
+        run: |
+          set -euo pipefail
+          bash runtime/build-runtime.sh arm64-v8a
+          python3 -I tooling/check_runtime_bundle.py arm64
+          python3 -I runtime/root-pty/build.py
+      - name: Build release APK
+        # The 2.5 GB daemon heap in gradle.properties runs out while zipflinger
+        # deflates libapp.so (~68 MB): java.lang.OutOfMemoryError: Java heap space
+        # in :app:packageArm64Release. The hosted runner has 16 GB.
+        env:
+          GRADLE_OPTS: -Dorg.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1024m -XX:ReservedCodeCacheSize=512m
+        run: tooling/build-apk.sh --no-companion --build-name 2.3.2-chroot
+      - name: Package failure diagnostics
+        if: failure()
+        run: |
+          df -h || true
+          free -m || true
+          sudo dmesg | tail -40 || true
+          for f in "$HOME"/.gradle/daemon/*/daemon-*.out.log; do
+            [ -f "$f" ] || continue
+            echo "=== $f"
+            tail -c 20000 "$f" || true
+          done
+          ls -la app/build/app/outputs/flutter-apk 2>/dev/null | head -20 || true
+          du -sh app/build 2>/dev/null || true
+          (cd app/android && ./gradlew :app:packageArm64Release --stacktrace --info 2>&1 | grep -v '^2026.*\[DEBUG\]' | tail -150) || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apk-release
+          path: app/build/app/outputs/flutter-apk/*.apk
+          retention-days: 7
+          if-no-files-found: error
