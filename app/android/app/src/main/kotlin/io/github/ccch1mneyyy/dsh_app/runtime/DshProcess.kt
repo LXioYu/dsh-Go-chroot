@@ -322,8 +322,17 @@ class DshProcess(
             try {
                 val node = if (p.isAlive) guestRecord() else null
                 if (node != null) signalOwned(node, OsConstants.SIGTERM)
-                else if (chroot && p.isAlive) p.destroy() // the script may fail before writing its pid file
+                else if (!chroot && p.isAlive) p.destroy() // no su: an ordinary app-uid child
+                // The chroot engine is spawned by `su` and inherits the su domain, where
+                // SELinux refuses this uid's /proc reads and signals: p.destroy() and
+                // signalOwned() are both denied and p would wait forever. Signal it through
+                // root, like the stale sweep before a start.
+                if (chroot && p.isAlive) rootSignal(OsConstants.SIGTERM)
                 waitExit(p, 5000)
+                if (chroot && p.isAlive) {
+                    rootSignal(OsConstants.SIGKILL)
+                    waitExit(p, 2000)
+                }
             } finally {
                 try {
                     if (p.isAlive) p.destroyForcibly()
@@ -417,26 +426,49 @@ class DshProcess(
      * match the rootfs marker every guest process carries in its environment.
      */
     private fun reapLeftovers(rootPath: String) {
-        val su = ChrootLaunch.findSu() ?: return
         val runtimeDir = File(rootPath).parentFile ?: return
         val script = ChrootLaunch.reapScriptFile(runtimeDir)
-        script.writeText(ChrootLaunch.reapScript(rootPath, AndroidProcess.myUid()))
-        script.setReadable(true, false)
-        val killed = try {
+        val killed = runRootScript(
+            script, ChrootLaunch.reapScript(rootPath, AndroidProcess.myUid()), "stale engine sweep",
+        ) ?: return
+        if (killed > 0) listener.onLog("[dsh-app] stopped $killed stale engine process(es) from an earlier launch", "system")
+    }
+
+    /**
+     * Signals this rootfs' engine through `su` ([ChrootLaunch.killScript] also matches a launcher
+     * still in its setup phase). True when a process was signalled.
+     */
+    private fun rootSignal(signal: Int): Boolean {
+        val rootPath = rootfs.canonicalPath
+        val runtimeDir = File(rootPath).parentFile ?: return false
+        val name = if (signal == OsConstants.SIGKILL) "SIGKILL" else "SIGTERM"
+        val scriptBody = ChrootLaunch.killScript(
+            rootPath, AndroidProcess.myUid(), signal, ChrootLaunch.scriptFile(runtimeDir).absolutePath,
+        )
+        val killed = runRootScript(ChrootLaunch.signalScriptFile(runtimeDir), scriptBody, "$name signal") ?: return false
+        if (killed > 0) listener.onLog("[dsh-app] sent $name to $killed engine process(es)", "system")
+        return killed > 0
+    }
+
+    /** Writes [body] to [script], runs it through `su`, and reads the count it prints (null: failed). */
+    private fun runRootScript(script: File, body: String, what: String): Int? {
+        val su = ChrootLaunch.findSu() ?: return null
+        return try {
+            script.writeText(body)
+            script.setReadable(true, false)
             val p = ProcessBuilder(su, "-c", "exec /system/bin/sh ${ChrootLaunch.quote(script.absolutePath)}")
                 .redirectErrorStream(true).start()
             val out = p.inputStream.bufferedReader().use { it.readText() }
             if (!p.waitFor(15, TimeUnit.SECONDS)) {
                 p.destroyForcibly()
-                listener.onLog("[dsh-app] stale engine sweep timed out", "system")
-                return
+                listener.onLog("[dsh-app] $what timed out", "system")
+                return null
             }
             out.lineSequence().map { it.trim() }.lastOrNull { it.toIntOrNull() != null }?.toIntOrNull() ?: 0
         } catch (e: Exception) {
-            listener.onLog("[dsh-app] stale engine sweep failed (${e.javaClass.simpleName}: ${e.message})", "system")
-            return
+            listener.onLog("[dsh-app] $what failed (${e.javaClass.simpleName}: ${e.message})", "system")
+            null
         }
-        if (killed > 0) listener.onLog("[dsh-app] stopped $killed stale engine process(es) from an earlier launch", "system")
     }
 
     /** Waits until [port] can be bound again, so the fixed port becomes usable after a stop. */

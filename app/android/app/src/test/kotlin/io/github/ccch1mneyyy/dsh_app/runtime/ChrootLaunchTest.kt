@@ -117,6 +117,24 @@ class ChrootLaunchTest {
         assertTrue(script.contains("*'/lib/bin.js'*) /system/bin/kill -9"))
         assertTrue(script.endsWith("echo \"\$n\"\n"))
         assertEquals(File("$runtime/reap-leftovers.sh"), ChrootLaunch.reapScriptFile(File(runtime)))
+        assertEquals(File("$runtime/signal-engine.sh"), ChrootLaunch.signalScriptFile(File(runtime)))
+    }
+
+    @Test fun stopSignalsTheEngineAndOurLauncherThroughRoot() {
+        // The su-domain engine (and a launcher still in its setup phase) is killed by root:
+        // SELinux denies the app's own signal, so a stop without this never completes.
+        val launcher = "$runtime/chroot-launch.sh"
+        val script = ChrootLaunch.killScript(root, 10403, 15, launcher)
+        assertTrue(script.contains("L='$launcher'\n"))
+        assertTrue(script.contains("case \"\$S\" in *\"\$L\"*) /system/bin/kill -15"))
+        assertTrue(script.contains("continue ;; esac"))
+        // The engine itself still only matches this rootfs marker, this uid and lib/bin.js.
+        assertTrue(script.contains("grep -qx \"DSH_GO_RUNTIME_ROOT=\$R\""))
+        assertTrue(script.contains("*'/lib/bin.js'*) /system/bin/kill -15"))
+        assertTrue(script.endsWith("echo \"\$n\"\n"))
+        // The plain sweep stays as it was: SIGKILL, no launcher match.
+        assertFalse(ChrootLaunch.reapScript(root, 10403).contains("L="))
+        assertTrue(ChrootLaunch.reapScript(root, 10403).contains("kill -9"))
     }
 
     @Test fun identityReadsTheAppUidAndGroups() {

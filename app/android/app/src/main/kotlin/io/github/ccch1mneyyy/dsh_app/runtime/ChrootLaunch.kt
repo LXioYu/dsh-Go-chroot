@@ -142,6 +142,9 @@ object ChrootLaunch {
     /** Script file the sweep is written to (beside the rootfs). */
     fun reapScriptFile(runtimeDir: File): File = File(runtimeDir, "reap-leftovers.sh")
 
+    /** Script file a stop signal is written to (beside the rootfs). */
+    fun signalScriptFile(runtimeDir: File): File = File(runtimeDir, "signal-engine.sh")
+
     /**
      * Root-side sweep run before every start (its script is passed to `su -c`). The engine runs
      * under `su` (the su domain), so the app's own uid sweep cannot read its /proc entries and
@@ -150,20 +153,35 @@ object ChrootLaunch {
      * environment and kill this rootfs' engine (`lib/bin.js`) only. Only processes of the app's
      * own [uid] are killed (other app instances in a VM share the path). Prints the number killed.
      */
-    fun reapScript(rootPath: String, uid: Int): String = """
-        |R=${quote(rootPath)}
-|U=$uid
-|n=0
-|for d in /proc/[0-9]*; do
-|  [ -r "${'$'}d/environ" ] || continue
-|  [ "${'$'}(/system/bin/stat -c %u "${'$'}d" 2>/dev/null)" = "${'$'}U" ] || continue
-|  /system/bin/tr '\0' '\n' < "${'$'}d/environ" 2>/dev/null | /system/bin/grep -qx "DSH_GO_RUNTIME_ROOT=${'$'}R" || continue
-|  case "${'$'}(/system/bin/tr '\0' ' ' < "${'$'}d/cmdline" 2>/dev/null)" in
-|    *'/lib/bin.js'*) /system/bin/kill -9 "${'$'}{d#/proc/}" 2>/dev/null && n=${'$'}((n+1)) ;;
-|  esac
-|done
-|echo "${'$'}n"
-""".trimMargin()
+    fun reapScript(rootPath: String, uid: Int): String = killScript(rootPath, uid, 9)
+
+    /**
+     * Root-side signal for this rootfs' engine ([reapScript] with another [signal]) and, when
+     * [scriptPath] is given, for a launcher still in its setup phase: its command line names our
+     * launcher script before the guest command (and its uid) is in place. The engine inherits the
+     * `su` domain, where SELinux refuses the app's own signal and /proc reads. Prints the number
+     * signalled.
+     */
+    fun killScript(rootPath: String, uid: Int, signal: Int, scriptPath: String? = null): String = buildString {
+        appendLine("R=${quote(rootPath)}")
+        if (scriptPath != null) appendLine("L=${quote(scriptPath)}")
+        appendLine("U=$uid")
+        appendLine("n=0")
+        appendLine("for d in /proc/[0-9]*; do")
+        appendLine("  [ -r \"\$d/cmdline\" ] || continue")
+        appendLine("  S=\$(/system/bin/tr '\\0' ' ' < \"\$d/cmdline\")")
+        if (scriptPath != null) {
+            appendLine("  case \"\$S\" in *\"\$L\"*) /system/bin/kill -$signal \"\${d#/proc/}\" 2>/dev/null && n=\$((n+1)); continue ;; esac")
+        }
+        appendLine("  [ -r \"\$d/environ\" ] || continue")
+        appendLine("  [ \"\$(/system/bin/stat -c %u \"\$d\" 2>/dev/null)\" = \"\$U\" ] || continue")
+        appendLine("  /system/bin/tr '\\0' '\\n' < \"\$d/environ\" 2>/dev/null | /system/bin/grep -qx \"DSH_GO_RUNTIME_ROOT=\$R\" || continue")
+        appendLine("  case \"\$S\" in")
+        appendLine("    *'/lib/bin.js'*) /system/bin/kill -$signal \"\${d#/proc/}\" 2>/dev/null && n=\$((n+1)) ;;")
+        appendLine("  esac")
+        appendLine("done")
+        appendLine("echo \"\$n\"")
+    }
 
     private fun absolutePath(value: String): Boolean =
         value.startsWith('/') && value != "/" &&
