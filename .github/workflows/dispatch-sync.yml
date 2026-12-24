@@ -1,12 +1,17 @@
-# A fork's own scheduled workflows are throttled by GitHub (the dsh-Go fork got
-# one run in 22 hours). This repository is a plain repository, so its schedule
-# fires: every 30 minutes (offset off the hour) it tells LXioYu/dsh-Go to sync with upstream and
-# build the chroot release.
+# GitHub throttles scheduled workflows on forked and low-traffic repositories (the
+# dsh-Go fork got one scheduled run in 22 hours), so a cron alone cannot keep the
+# chroot release current. This repository is a plain repository and its schedule
+# does fire; each run then stays alive for up to ~5.5 hours and asks LXioYu/dsh-Go
+# to sync with upstream and build whenever upstream's main moves.
+#
+# The fork's own Chroot Release APK workflow accepts repository_dispatch
+# (sync-upstream): its sync job fast-forwards main from upstream and merges main
+# into chroot, and its build job only runs when something actually changed.
 name: Dispatch chroot sync
 
 on:
   schedule:
-    - cron: '9,39 * * * *'
+    - cron: '9 */3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -17,16 +22,32 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  dispatch:
+  watch:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ secrets.DSH_SYNC_TOKEN }}
+      UPSTREAM: ccch1mneyyy/dsh-Go
+      TARGET: LXioYu/dsh-Go
     steps:
-      - name: Ask LXioYu/dsh-Go to sync and build
-        env:
-          GH_TOKEN: ${{ secrets.DSH_SYNC_TOKEN }}
+      - name: Ask the fork to sync and build while upstream moves
         run: |
           set -euo pipefail
           : "${GH_TOKEN:?missing DSH_SYNC_TOKEN}"
-          gh api --method POST /repos/LXioYu/dsh-Go/dispatches \
-            -f event_type=sync-upstream \
-            -f 'client_payload[source]=LXioYu/dsh-Go-chroot'
+          last=""
+          while true; do
+            sha=$(gh api "repos/$UPSTREAM/commits/main" --jq .sha)
+            if [ "$sha" != "$last" ]; then
+              echo "upstream main is $sha; asking $TARGET to sync"
+              gh api --method POST "repos/$TARGET/dispatches" \
+                -f event_type=sync-upstream \
+                -f 'client_payload[source]=LXioYu/dsh-Go-chroot'
+              last="$sha"
+            fi
+            # Keep the job inside its timeout: leave before GitHub kills it.
+            if [ "$SECONDS" -gt $((330 * 60)) ]; then
+              echo 'handing over to the next scheduled run'
+              break
+            fi
+            sleep 120
+          done
