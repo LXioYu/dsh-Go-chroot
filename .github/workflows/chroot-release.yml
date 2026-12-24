@@ -10,8 +10,8 @@
 name: Chroot Release APK
 
 on:
-  schedule:
-    - cron: '*/30 * * * *'
+  push:
+    branches: [chroot]
   workflow_dispatch:
 
 permissions:
@@ -22,69 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync:
-    name: Sync main and merge into chroot
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    outputs:
-      changed: ${{ steps.merge.outputs.changed }}
-      sha: ${{ steps.merge.outputs.sha }}
-    steps:
-      - name: Sync with upstream and merge
-        id: merge
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          python3 - <<'PY'
-          import json, os, sys, urllib.request, urllib.error
-
-          token = os.environ["GH_TOKEN"]
-          repo = os.environ["GITHUB_REPOSITORY"]
-
-          def call(path, payload=None):
-              data = None if payload is None else json.dumps(payload).encode()
-              req = urllib.request.Request(
-                  "https://api.github.com" + path, data=data,
-                  method="GET" if data is None else "POST",
-                  headers={"Authorization": "Bearer " + token,
-                           "Accept": "application/vnd.github+json",
-                           "Content-Type": "application/json",
-                           "X-GitHub-Api-Version": "2022-11-28"})
-              try:
-                  with urllib.request.urlopen(req) as r:
-                      return r.status, r.read().decode()
-              except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode()
-
-          status, body = call("/repos/%s/merge-upstream" % repo, {"branch": "main"})
-          print("merge-upstream:", status, body)
-          if status == 409:
-              sys.exit("upstream main does not fast-forward: fix main and run the workflow again")
-          if status != 200:
-              sys.exit("merge-upstream failed with %d" % status)
-          upstream_moved = json.loads(body).get("merge_type") not in (None, "none")
-
-          status, body = call("/repos/%s/merges" % repo, {"base": "chroot", "head": "main"})
-          print("merge main into chroot:", status, body[:300])
-          if status == 409:
-              sys.exit("main does not merge into chroot: fix the conflict and run the workflow again")
-          if status not in (201, 204):
-              sys.exit("merging main into chroot failed with %d" % status)
-          merged = status == 201
-
-          status, body = call("/repos/%s/git/ref/heads/chroot" % repo)
-          if status != 200:
-              sys.exit("cannot read chroot: %d %s" % (status, body))
-          sha = json.loads(body)["object"]["sha"]
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              out.write("changed=%s\nsha=%s\n" % ("true" if (upstream_moved or merged) else "false", sha))
-          print("changed:", upstream_moved or merged, "chroot:", sha)
-          PY
-
   build:
     name: Build the chroot release APK
-    needs: sync
-    if: needs.sync.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -94,7 +33,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ needs.sync.outputs.sha }}
           persist-credentials: false
       - name: Read the version name and build number
         id: version
@@ -229,5 +167,5 @@ jobs:
           tag="chroot-v$VERSION_NAME-$BUILD_NUMBER"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
             --title "DSH Go chroot $VERSION_NAME (build $BUILD_NUMBER)" \
-            --notes "Chroot-enabled arm64 release built from ${{ needs.sync.outputs.sha }}, upstream $VERSION_NAME, signed with the fork's release key." \
+            --notes "Chroot-enabled arm64 release built from ${{ github.sha }}, upstream $VERSION_NAME, signed with the fork's release key." \
             "$OUT/$APK" "$OUT/SHA256SUMS"
