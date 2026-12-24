@@ -1,0 +1,32 @@
+# A fork's own scheduled workflows are throttled by GitHub (the dsh-Go fork got
+# one run in 22 hours). This repository is a plain repository, so its schedule
+# fires: every 30 minutes it tells LXioYu/dsh-Go to sync with upstream and
+# build the chroot release.
+name: Dispatch chroot sync
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dispatch-chroot-sync
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Ask LXioYu/dsh-Go to sync and build
+        env:
+          GH_TOKEN: ${{ secrets.DSH_SYNC_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?missing DSH_SYNC_TOKEN}"
+          gh api --method POST /repos/LXioYu/dsh-Go/dispatches \
+            -f event_type=sync-upstream \
+            -f 'client_payload[source]=LXioYu/dsh-Go-chroot'

@@ -10,8 +10,6 @@
 name: Chroot Release APK
 
 on:
-  push:
-    branches: [chroot]
   workflow_dispatch:
 
 permissions:
